@@ -1,0 +1,26 @@
+# Environment files
+.env
+.venv/
+env/
+venv/
+ENV/
+
+# Python cache files
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Gradio cache directory
+.gradio/
+
+# SQLite databases & Chroma vector stores
+chroma_db/
+chroma_db_*
+data/
+
+# VS Code directory
+.vscode/
+
+# Embedded repository
+advanced-pdf-rag-assistant/
