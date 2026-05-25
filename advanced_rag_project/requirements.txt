@@ -11,7 +11,7 @@ langchain-google-genai==4.2.3
 chromadb==0.4.24
 
 # Document Loaders & Parsing
-unstructured==0.13.3
+unstructured>=0.16.0
 pypdf==4.2.0
 
 # Re-ranking & Embeddings (Cross-Encoder)
