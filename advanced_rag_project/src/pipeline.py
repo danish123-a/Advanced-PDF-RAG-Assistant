@@ -1,4 +1,5 @@
-from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
+from langchain_google_genai import ChatGoogleGenerativeAI
+from src.ingestion import RobustGoogleEmbeddings
 from langchain_community.vectorstores import Chroma
 from langchain_classic.retrievers.multi_query import MultiQueryRetriever
 from langchain_classic.retrievers import ContextualCompressionRetriever
@@ -27,7 +28,7 @@ def get_advanced_rag_chain():
     fallback_llm = ChatGoogleGenerativeAI(temperature=0, model="gemini-2.5-flash", max_retries=1)
     llm = primary_llm.with_fallbacks([fallback_llm])
     
-    embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
+    embeddings = RobustGoogleEmbeddings()
     vectorstore = Chroma(persist_directory=src.config.VECTOR_DB_DIR, embedding_function=embeddings)
     
     # 2. Query Translation (Multi-Query Retriever)

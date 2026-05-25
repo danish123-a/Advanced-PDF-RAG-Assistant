@@ -3,6 +3,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_community.vectorstores import Chroma
 from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
 from google import genai
 from google.genai import types
 from pypdf import PdfReader, PdfWriter
@@ -13,10 +14,83 @@ import time
 import asyncio
 import io
 
+class RobustGoogleEmbeddings(Embeddings):
+    def __init__(self, model="models/gemini-embedding-001", api_key=None):
+        # Load API key from config if not passed
+        api_key = api_key or src.config.GEMINI_API_KEY
+        self.base_embeddings = GoogleGenerativeAIEmbeddings(model=model, google_api_key=api_key)
+        
+    async def _embed_batch_async(self, batch, batch_idx, total_batches, semaphore):
+        async with semaphore:
+            retries = 8
+            backoff = 2.0
+            for attempt in range(retries):
+                try:
+                    # Run the synchronous base embed_documents in a thread to keep it async friendly
+                    embeddings = await asyncio.to_thread(self.base_embeddings.embed_documents, batch)
+                    return embeddings
+                except Exception as e:
+                    err_str = str(e)
+                    if "429" in err_str or "resource_exhausted" in err_str.lower() or "limit" in err_str.lower():
+                        print(f"Embedding rate limit hit (429) on batch {batch_idx}/{total_batches}. Retrying in {backoff:.1f}s... (Attempt {attempt+1}/{retries})")
+                        await asyncio.sleep(backoff)
+                        backoff *= 2.0
+                    else:
+                        raise e
+            raise Exception(f"Failed to generate embeddings for batch {batch_idx} due to rate limits after {retries} attempts.")
+
+    async def async_embed_documents(self, texts):
+        # Use a larger batch size (100) to significantly reduce the number of API requests
+        batch_size = 100
+        batches = [texts[i:i+batch_size] for i in range(0, len(texts), batch_size)]
+        total_batches = len(batches)
+        
+        # Concurrency limit of 4 parallel requests to stay within rate/quota limits
+        semaphore = asyncio.Semaphore(4)
+        
+        tasks = [
+            self._embed_batch_async(batch, idx + 1, total_batches, semaphore)
+            for idx, batch in enumerate(batches)
+        ]
+        
+        results = await asyncio.gather(*tasks)
+        
+        # Flatten the list of lists
+        all_embeddings = []
+        for r in results:
+            all_embeddings.extend(r)
+        return all_embeddings
+
+    def embed_documents(self, texts):
+        # Run the async batch embedder in a new event loop inside this background thread
+        try:
+            return asyncio.run(self.async_embed_documents(texts))
+        except RuntimeError:
+            loop = asyncio.get_event_loop()
+            return loop.run_until_complete(self.async_embed_documents(texts))
+
+    def embed_query(self, text):
+        retries = 5
+        backoff = 2.0
+        for attempt in range(retries):
+            try:
+                return self.base_embeddings.embed_query(text)
+            except Exception as e:
+                err_str = str(e)
+                if "429" in err_str or "resource_exhausted" in err_str.lower() or "limit" in err_str.lower():
+                    print(f"Embedding rate limit hit (429) on query. Retrying in {backoff:.1f}s... (Attempt {attempt+1}/{retries})")
+                    time.sleep(backoff)
+                    backoff *= 2.0
+                else:
+                    raise e
+        raise Exception(f"Failed to generate query embedding due to rate limits after {retries} attempts.")
+
 async def transcribe_page_with_gemini(client, page_num, page_bytes, model, semaphore):
     async with semaphore:
-        retries = 3
-        delay = 2
+        # Respect Hugging Face / Google Free Tier rate limits (15 RPM) by waiting between requests
+        await asyncio.sleep(4.0) 
+        retries = 5
+        delay = 4.0
         for attempt in range(retries):
             try:
                 print(f"Attempting OCR transcription for page {page_num} with model '{model}' (Attempt {attempt + 1}/{retries})...")
@@ -37,9 +111,9 @@ async def transcribe_page_with_gemini(client, page_num, page_bytes, model, semap
             except Exception as e:
                 print(f"Attempt {attempt + 1} failed for page {page_num} using model '{model}': {e}")
                 if attempt < retries - 1:
-                    print(f"Page {page_num} retrying in {delay} seconds...")
+                    print(f"Page {page_num} retrying in {delay:.1f} seconds...")
                     await asyncio.sleep(delay)
-                    delay *= 2
+                    delay *= 2.0
         raise Exception(f"Failed to transcribe page {page_num} using model '{model}' after {retries} attempts.")
 
 async def transcribe_pdf_with_gemini_async(file_path):
@@ -56,10 +130,10 @@ async def transcribe_pdf_with_gemini_async(file_path):
         writer.write(out_io)
         pages_data.append((i + 1, out_io.getvalue()))
         
-    print(f"Split PDF into {len(pages_data)} pages for concurrent processing.")
+    print(f"Split PDF into {len(pages_data)} pages for processing.")
     
-    # Limit concurrency to 3 to be safe with rate limits (15 RPM on free tier)
-    semaphore = asyncio.Semaphore(3)
+    # Process 1 page at a time (sequential) to remain well under the 15 RPM free tier rate limit
+    semaphore = asyncio.Semaphore(1)
     models = ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
     
     for model in models:
@@ -120,8 +194,8 @@ async def ingest_documents():
     if len(chunks) == 0:
         raise ValueError("No readable text chunks could be extracted from the PDF. Please make sure the PDF has searchable/selectable text (not just scanned images).")
         
-    # Store in ChromaDB using Google Gemini Embeddings
-    embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
+    # Store in ChromaDB using our RobustGoogleEmbeddings wrapper
+    embeddings = RobustGoogleEmbeddings()
     
     # Run Chroma.from_documents in a separate thread so it doesn't block the async event loop
     vectorstore = await asyncio.to_thread(
