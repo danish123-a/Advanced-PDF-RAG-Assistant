@@ -22,12 +22,18 @@ class RobustGoogleEmbeddings(Embeddings):
         
     async def _embed_batch_async(self, batch, batch_idx, total_batches, semaphore):
         async with semaphore:
+            # Respect Google Free Tier rate limits (15 RPM = 1 request per 4s)
+            # We pace requests sequentially to maximize throughput without hitting 429s.
+            if batch_idx > 1:
+                await asyncio.sleep(4.1)
+                
             retries = 8
             backoff = 2.0
             for attempt in range(retries):
                 try:
                     # Run the synchronous base embed_documents in a thread to keep it async friendly
                     embeddings = await asyncio.to_thread(self.base_embeddings.embed_documents, batch)
+                    print(f"Successfully embedded batch {batch_idx}/{total_batches}")
                     return embeddings
                 except Exception as e:
                     err_str = str(e)
@@ -45,8 +51,8 @@ class RobustGoogleEmbeddings(Embeddings):
         batches = [texts[i:i+batch_size] for i in range(0, len(texts), batch_size)]
         total_batches = len(batches)
         
-        # Concurrency limit of 4 parallel requests to stay within rate/quota limits
-        semaphore = asyncio.Semaphore(4)
+        # Concurrency limit of 1 to strictly pace requests
+        semaphore = asyncio.Semaphore(1)
         
         tasks = [
             self._embed_batch_async(batch, idx + 1, total_batches, semaphore)
